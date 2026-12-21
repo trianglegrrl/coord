@@ -1,0 +1,17 @@
+{
+  "agents": [
+    {
+      "agent_id": "aad2747007d28dcac",
+      "agent_type": "feature-dev:code-reviewer",
+      "started_at": "2026-12-21T22:29:48.349Z",
+      "parent_mode": "none",
+      "status": "completed",
+      "completed_at": "2026-12-21T22:31:24.263Z",
+      "duration_ms": 95914
+    }
+  ],
+  "total_spawned": 1,
+  "total_completed": 1,
+  "total_failed": 0,
+  "last_updated": "2026-12-21T22:31:24.368Z"
+}

@@ -8,6 +8,7 @@ under an exclusive file lock, so two agents can never take the same number or sl
 Run `coord help` for the commands.
 """
 import fcntl, json, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,14 +29,30 @@ def trusted_home(cand):
         return False
 
 
+HOMES = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "coord" / "homes.json"
+
+
+def home_map():
+    """Folders outside the project that use its coord folder (coord home add): {folder: coord folder}."""
+    try:
+        if HOMES.stat().st_uid != os.getuid():
+            return {}
+        return json.loads(HOMES.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def find_home():
-    """The project's coord folder: $COORD_HOME, else found from the current folder upward:
-    <dir>/coord/config.json, or the sibling work folder <dir>-work/coord/config.json."""
+    """The project's coord folder: $COORD_HOME; else a folder mapped with coord home add; else found from
+    the current folder upward: <dir>/coord/config.json, or the sibling work folder <dir>-work/coord/config.json."""
     env = os.environ.get("COORD_HOME")
     if env:
         return Path(env).expanduser().resolve()
+    mapped = home_map()
+    # From here upward, the nearest folder wins: at each level its own coord folder, then a mapping.
     for d in [Path.cwd(), *Path.cwd().parents]:
-        for cand in (d / "coord", d.parent / f"{d.name}-work" / "coord"):
+        h = mapped.get(str(d))
+        for cand in (d / "coord", d.parent / f"{d.name}-work" / "coord", *([Path(h)] if h else [])):
             if (cand / "config.json").is_file() and trusted_home(cand):
                 return cand.resolve()
     print("coord: no coord folder found from here; set COORD_HOME=<project work folder>/coord", file=sys.stderr)
@@ -57,8 +74,9 @@ def set_home():
     CONFIG = HOME / "config.json"
 
 SAFE_GIT = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"]
-HOURS = {"reservation": 72, "claim": 48, "merge": 3, "heavy": 2}
-SLOTS = ("merge", "heavy")
+HOURS = {"reservation": 72, "claim": 48, "merge": 3, "heavy": 2, "light": 0.75}
+SLOTS = ("merge", "heavy", "light")
+REMIND_HOURS = 6
 
 
 def die(msg, code=1):
@@ -111,7 +129,8 @@ def locked_state(write=True):
             st = json.loads(STATE.read_text()) if STATE.exists() else {}
         except ValueError:
             die(f"{STATE} is not valid JSON; fix it by hand (it is the only copy)")
-        for k, v in (("reservations", []), ("claims", []), ("slots", {}), ("queues", {}), ("inbox_read", {})):
+        for k, v in (("reservations", []), ("claims", []), ("slots", {}), ("queues", {}), ("inbox_read", {}),
+                     ("watches", []), ("agents", {}), ("handovers", []), ("main", {})):
             st.setdefault(k, v)
         yield st
         if write:
@@ -198,11 +217,250 @@ def notify(who, text):
     with open(INBOX / f"{term_of(who).replace('/', '_')}.md", "a") as f:
         f.write(f"\n## {stamp()} {marker()}\n\n{text}\n")
     try:
-        r = subprocess.run(["env", "-u", "HC_TERMINAL_ID", "hc", "send", term_of(who), f"{marker()} {text}"],
+        # The pasted copy is one plain line: a newline or an escape sequence could end the paste early, and what
+        # followed would arrive without the marker, looking as if the owner typed it. The inbox keeps the original.
+        pasted = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", f"{marker()} {text}")
+        r = subprocess.run(["env", "-u", "HC_TERMINAL_ID", "hc", "send", term_of(who), pasted],
                            capture_output=True, timeout=15)
         return r.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
         return False
+
+
+def notify_many(msgs, skip=None):
+    """Send (terminal, text, kind) messages in parallel, one message per terminal. The terminal `skip` (the agent
+    that just merged) is not told main moved, and sees its own other notices here instead of in a paste."""
+    by = {}
+    for t, text, kind in msgs:
+        if t == skip:
+            if kind != "main":
+                print(f"coord: {text}")
+            continue
+        by.setdefault(t, []).append(text)
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(lambda kv: notify(kv[0], "from coord: " + " ".join(kv[1])), by.items()))
+    return sorted(by)
+
+
+def mins(t):
+    m = int((now() - t) / 60)
+    return f"{m} min" if m < 120 else f"{m / 60:.1f} h"
+
+
+def main_head():
+    """origin/main's last commit and the files it changed against its first parent."""
+    out = git("log", "-1", "--format=%H%x09%h%x09%an%x09%ct%x09%s", "origin/main", check=False).strip()
+    if not out:
+        return None
+    full, short, author, ct, subject = out.split("\t", 4)
+    files = git("diff", "--name-only", "origin/main^1", "origin/main", check=False).split()
+    return {"sha": full, "short": short, "author": author, "at": int(ct), "subject": subject, "files": files}
+
+
+_MAIN_NUMS = {}
+
+
+def main_numbers(series):
+    """The numbers of a series on origin/main (cached for one run)."""
+    if series not in _MAIN_NUMS:
+        spec = config()["series"][series]
+        rx = re.compile(spec["pattern"], re.M)
+        out = git("grep", "-h", "-o", "-E", spec["grep"], "origin/main", "--", *spec["paths"], check=False)
+        nums = {int(m.group(1)) for m in rx.finditer(out)}
+        if spec.get("dir"):
+            for name in git("ls-tree", "--name-only", f"origin/main:{spec['dir']}", check=False).split():
+                m = re.search(spec["file_pattern"], name)
+                if m:
+                    nums.add(int(m.group(1)))
+        _MAIN_NUMS[series] = nums
+    return _MAIN_NUMS[series]
+
+
+def on_main(ident):
+    """Is a decision number or canon id on origin/main yet?"""
+    m = re.fullmatch(r"([A-Z]+)-0*([0-9]+)", ident)
+    if m and m.group(1) in config()["series"]:
+        return int(m.group(2)) in main_numbers(m.group(1))
+    return bool(defining_files(ident, {p for _, p in mention_files(ident, paths=("data",))}))
+
+
+def holders(st):
+    """Every terminal that holds something now: claims, reservations, slots, queues."""
+    out = {}
+    for x in st["claims"] + st["reservations"]:
+        if live(x):
+            out.setdefault(term_of(x["who"]), []).append(x)
+    for name in SLOTS:
+        s = st["slots"].get(name)
+        if s and s["expires"] > now():
+            out.setdefault(term_of(s["who"]), [])
+        for e in st["queues"].get(name, []):
+            if e["expires"] > now():
+                out.setdefault(term_of(e["who"]), [])
+    return out
+
+
+def snapshot():
+    """A copy of the state, taken under the lock and read after it (slow work never holds the lock)."""
+    with locked_state(write=False) as st:
+        return json.loads(json.dumps(st))
+
+
+def is_ancestor(a, b):
+    r = subprocess.run(["git", *SAFE_GIT, "-C", config()["repo"], "merge-base", "--is-ancestor", a, b], capture_output=True)
+    return r.returncode == 0
+
+
+def key(x):
+    return (x.get("thing") or x.get("id"), x["who"], x["at"])
+
+
+def sweep(skip=None):
+    """Bring the notices up to date (call after a fetch): main moved, a watched id merged, a holding about to
+    expire. The git work runs on a snapshot outside the lock; under the lock, each notice is sent only if no
+    other agent's sweep sent it first. Returns (main's head, terminals told)."""
+    head = main_head()
+    snap = snapshot()
+    old = snap["main"].get("sha")
+    moved = bool(head and head["sha"] != old)
+    if moved and old and is_ancestor(head["sha"], old):
+        moved = False  # our view of origin/main is older than what coord already recorded
+    main_msgs = []
+    if moved and old:
+        files = git("diff", "--name-only", old, head["sha"], check=False).split() if is_ancestor(old, head["sha"]) else head["files"]
+        shown = ", ".join(files[:8]) + (f" (+{len(files) - 8} more)" if len(files) > 8 else "")
+        fs = set(files)
+        for t, items in holders(snap).items():
+            hit = [x["thing"] for x in items if x.get("thing", "").startswith("file:") and x["thing"][5:] in fs]
+            hit += [x["thing"] for x in items if "thing" in x and not x["thing"].startswith(("file:", "topic:"))
+                    and files_of(x["thing"]) & fs]
+            main_msgs.append((t, f"main moved to {head['short']} ({head['subject']}; by {head['author']}). Files: {shown or 'none'}. "
+                                 "Merge origin/main into your branch before your next commit; the pre-commit sweep needs it."
+                                 + (f" It changed what you claimed: {', '.join(hit)}." if hit else ""), "main"))
+    landed = {key(w) for w in snap["watches"] if not w.get("done") and on_main(w["id"])}
+    msgs = []
+    with locked_state() as st:
+        if moved and st["main"].get("sha") == old:
+            st["main"] = {"sha": head["sha"], "seen_at": now()}
+            msgs += main_msgs
+        for w in st["watches"]:
+            if not w.get("done") and key(w) in landed:
+                w["done"] = now()
+                msgs.append((term_of(w["who"]), f"{w['id']} is on main now" + (f" (origin/main {head['short']})." if head else "."), "watch"))
+        for x in st["claims"] + st["reservations"]:
+            if live(x) and x["expires"] - now() < REMIND_HOURS * 3600 and not x.get("reminded"):
+                x["reminded"] = now()
+                what = f"claim on {x['thing']}" if "thing" in x else f"reservation {x['id']}"
+                msgs.append((term_of(x["who"]), f"your {what} expires at {stamp(x['expires'])}. Run coord renew to keep it "
+                                                "(or coord claim it again with --hours N), or let it go.", "expiry"))
+    return head, notify_many(msgs, skip)
+
+
+def back(st, who):
+    """An agent that takes something is active again, whatever the board said."""
+    st["agents"].pop(term_of(who), None)
+
+
+def herdr_agents():
+    """The terminals of the project's Herdr space (config key "space"): [(terminal, tab, status)]."""
+    space = config().get("space")
+    if not space:
+        return []
+    try:
+        data = json.loads(subprocess.run(["herdr-app", "ls"], capture_output=True, text=True, timeout=10).stdout)
+    except Exception:
+        return []
+    found = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("name") == space and isinstance(o.get("tabs"), list):
+                for tab in o["tabs"]:
+                    for t in tab.get("terminals", []):
+                        if t.get("app"):
+                            found.append((t["terminal"], tab.get("name", ""), t.get("status") or ""))
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(data)
+    return found
+
+
+def branch_of(term):
+    """The branch an agent's terminal works on, and how it stands against origin/main."""
+    try:
+        info = json.loads(subprocess.run(["hc", "get", term, "--json"], capture_output=True, text=True, timeout=5).stdout)
+        cwd = (info.get("foreground") or {}).get("cwd") or info.get("cwd")
+    except Exception:
+        return ""
+    if not cwd:
+        return ""
+
+    def g(*a):
+        r = subprocess.run(["git", *SAFE_GIT, "-C", cwd, *a], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    common = g("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common or Path(common).resolve() != (Path(config()["repo"]) / ".git").resolve():
+        return ""
+    br = g("rev-parse", "--abbrev-ref", "HEAD")
+    br = "detached HEAD" if br == "HEAD" else br
+    counts = g("rev-list", "--left-right", "--count", "origin/main...HEAD").split()
+    ahead = int(counts[1]) if len(counts) == 2 else 0
+    if not ahead:
+        return f"{br}, nothing beyond main"
+    up = g("rev-parse", "--abbrev-ref", "@{u}")
+    unpushed = g("rev-list", "--count", "@{u}..HEAD") if up else ""
+    where = "local only, not pushed" if not up else (f"{unpushed} not pushed" if unpushed not in ("", "0") else "pushed")
+    return f"{br}, {ahead} commit{'s' if ahead != 1 else ''} not on main ({where})"
+
+
+def branch_status(br):
+    """How a branch of the main checkout stands: commits not on origin/main, and pushed or not. None if merged or unknown."""
+    if not git("rev-parse", "--verify", "-q", f"refs/heads/{br}", check=False).strip():
+        remote = git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{br}", check=False).strip()
+        if not remote:
+            return None
+        n = git("rev-list", "--count", f"origin/main..origin/{br}", check=False).strip()
+        return f"{n} commits not on main (on GitHub; no local copy)" if n not in ("", "0") else None
+    n = git("rev-list", "--count", f"origin/main..refs/heads/{br}", check=False).strip()
+    if n in ("", "0"):
+        return None
+    up = git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{br}", check=False).strip()
+    if not up:
+        return f"{n} commit{'s' if n != '1' else ''} not on main, local only (not pushed)"
+    ahead = git("rev-list", "--count", f"refs/remotes/origin/{br}..refs/heads/{br}", check=False).strip()
+    return f"{n} commit{'s' if n != '1' else ''} not on main" + (f", {ahead} not pushed" if ahead not in ("", "0") else ", pushed")
+
+
+def machine_load():
+    try:
+        one = os.getloadavg()[0]
+    except OSError:
+        return ""
+    busy = []
+    try:
+        ps = subprocess.run(["ps", "-A", "-o", "pcpu=,comm="], capture_output=True, text=True, timeout=5).stdout
+        rows = sorted(((float(l.split(None, 1)[0]), Path(l.split(None, 1)[1].strip()).name) for l in ps.splitlines()
+                       if len(l.split(None, 1)) == 2), reverse=True)
+        busy = [f"{n} ({c:.0f}%)" for c, n in rows[:4] if c >= 50]
+    except Exception:
+        pass
+    return f"load {one:.1f} on {os.cpu_count()} cores" + (f"; busy: {', '.join(busy)}" if busy else "")
+
+
+def unread(st):
+    """Messages each terminal has not read yet: {terminal: count}."""
+    out = {}
+    if INBOX.is_dir():
+        for f in INBOX.glob("*.md"):
+            t = f.stem
+            n = f.read_text(errors="replace")[st["inbox_read"].get(t, 0):].count("\n## ")
+            if n:
+                out[t] = n
+    return out
 
 
 # ---- commands -------------------------------------------------------------------------
@@ -217,6 +475,7 @@ def cmd_reserve(args):
     fetch()
     who = me()
     with locked_state() as st:
+        back(st, who)
         held = {r["n"]: r for r in st["reservations"] if r["series"] == series and (live(r) or r.get("status") == "merged")}
         if opts.get("number"):
             # Register a number you already use (written before coord existed, or agreed by message).
@@ -246,17 +505,16 @@ def cmd_reserve_id(args):
         for r in st["reservations"]:
             if r["id"] == ident and live(r):
                 die(f"{ident} is already reserved by {r['who']} ({r['for']})", 3)
-        found = git("grep", "-l", "-w", "-F", ident, "origin/main", "--", "data", check=False).strip()
+        found = mention_files(ident, paths=("data",))
         if found:
-            die(f"{ident} already exists on origin/main: {found.splitlines()[0].split(':', 1)[-1]}", 3)
+            die(f"{ident} already exists on origin/main: {found[0][1]}", 3)
         st["reservations"].append({"series": "id", "n": None, "id": ident, "who": who, "for": opts.get("for", ""),
                                    "branch": opts.get("branch", ""), "at": now(),
                                    "expires": now() + HOURS["reservation"] * 3600, "status": "held"})
-    others = [r for r in git("grep", "-l", "-w", "-F", ident, *all_refs(), "--", "data", check=False).split()
-              if not r.startswith("origin/main:")]
+    others = [ref for ref, _ in mention_files(ident, refs=all_refs(), paths=("data",)) if ref != "origin/main"]
     print(ident)
     if others:
-        print(f"note: {ident} already appears on branch {others[0].split(':')[0]}; check it isn't someone else's", file=sys.stderr)
+        print(f"note: {ident} already appears on branch {others[0]}; check it isn't someone else's", file=sys.stderr)
 
 
 def finish(args, status):
@@ -281,6 +539,16 @@ def finish(args, status):
                 r["status"] = status
                 r["done_at"] = now()
             print(f"{ident}: {status}")
+    if status == "merged":
+        fetch()
+        _MAIN_NUMS.clear()
+        before = snapshot()["main"].get("sha")
+        head, told = sweep(skip=term_of(me()))
+        if head and head["sha"] == before:
+            print("note: origin/main has not moved since coord last looked; if the merge is on GitHub, wait for it and run coord board",
+                  file=sys.stderr)
+        if told:
+            print(f"told {', '.join(told)} (main moved, a watched number merged, or a holding is about to expire)")
 
 
 def cmd_claim(args):
@@ -291,10 +559,12 @@ def cmd_claim(args):
     who = me()
     hours = float(opts.get("hours", HOURS["claim"]))
     with locked_state() as st:
+        back(st, who)
         for c in st["claims"]:
             if c["thing"] == thing and live(c):
                 if term_of(c["who"]) == term_of(who):
                     c["expires"] = now() + hours * 3600
+                    c.pop("reminded", None)
                     print(f"renewed {thing}")
                     return
                 die(f"{thing} is claimed by {c['who']} since {stamp(c['at'])} ({c['for']}). "
@@ -305,19 +575,36 @@ def cmd_claim(args):
     print(f"claimed {thing}")
     for c, why in overlaps(thing, others):
         print(f"warning: overlaps {c['thing']}, claimed by {c['who']} ({why}); agree with them who edits what", file=sys.stderr)
+    touching = [b for b in ruling_blocks() if not struck(b) and thing in field(b, "Touches").replace(",", " ").split()]
+    if touching:
+        print(f"note: rulings that touch {thing}: " + "; ".join(f"{rid(b)} {first_line(b)}" for b in touching)
+              + ". Read them (coord ruling show R-n) before you change it.", file=sys.stderr)
 
 
 DEFINES = r"^\s*-?\s*id:\s*['\"]?{id}['\"]?\s*(#.*)?$"
 
 
+def id_grep(ident):
+    """An extended regex for the id as a whole token: git grep -w would match WRK-landing inside WRK-landing-capsule."""
+    return "(^|[^A-Za-z0-9_-])" + re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", ident) + "([^A-Za-z0-9_-]|$)"
+
+
+def mention_files(ident, refs=("origin/main",), paths=("data", "docs", ":!data/build")):
+    """[(ref, path)] of files that mention the id as a whole token."""
+    out = git("grep", "-l", "-E", "-e", id_grep(ident), *refs, "--", *paths, check=False)
+    return [tuple(line.split(":", 1)) for line in out.split() if ":" in line]
+
+
+def defining_files(ident, paths):
+    pat = re.compile(config().get("defines", DEFINES).replace("{id}", re.escape(ident)), re.M)
+    return {p for p in paths if pat.search(git("show", f"origin/main:{p}", check=False))}
+
+
 def files_of(ident):
     """Files on origin/main where a canon id lives: the files that define it (an `id: X` line),
     else, for an id no file defines, every file that mentions it."""
-    out = git("grep", "-l", "-w", "-F", ident, "origin/main", "--", "data", "docs", ":!data/build", check=False)
-    mentions = {line.split(":", 1)[1] for line in out.split()}
-    pat = re.compile(config().get("defines", DEFINES).replace("{id}", re.escape(ident)), re.M)
-    defining = {p for p in mentions if pat.search(git("show", f"origin/main:{p}", check=False))}
-    return defining or mentions
+    mentions = {p for _, p in mention_files(ident)}
+    return defining_files(ident, mentions) or mentions
 
 
 def overlaps(thing, others):
@@ -338,8 +625,18 @@ def overlaps(thing, others):
 
 def cmd_unclaim(args):
     if not args:
-        die("usage: coord unclaim <thing> ...")
+        die("usage: coord unclaim <thing> ... | coord unclaim --branch B | coord unclaim --all")
     who = me()
+    if args[0] in ("--branch", "--all"):
+        if args[0] == "--branch" and len(args) < 2:
+            die("usage: coord unclaim --branch B")
+        with locked_state() as st:
+            mine = [c for c in st["claims"] if live(c) and term_of(c["who"]) == term_of(who)
+                    and (args[0] == "--all" or c.get("branch") == args[1])]
+            for c in mine:
+                c["status"] = "released"
+        print(f"released {len(mine)}: {', '.join(c['thing'] for c in mine)}" if mine else "you hold no matching claims")
+        return
     with locked_state() as st:
         for thing in args:
             hits = [c for c in st["claims"] if c["thing"] == thing and live(c) and term_of(c["who"]) == term_of(who)]
@@ -358,6 +655,7 @@ def cmd_renew(args):
         for c in st["claims"] + st["reservations"]:
             if live(c) and term_of(c["who"]) == term_of(who):
                 c["expires"] = now() + HOURS["claim" if "thing" in c else "reservation"] * 3600
+                c.pop("reminded", None)
                 n += 1
         for name, s in st["slots"].items():
             if s and term_of(s["who"]) == term_of(who):
@@ -369,7 +667,7 @@ def cmd_renew(args):
 def cmd_slot(args):
     """slot take|release|wait <merge|heavy> [--for TEXT]"""
     if len(args) < 2 or args[0] not in ("take", "release", "wait") or args[1] not in SLOTS:
-        die("usage: coord slot take|wait|release merge|heavy [--for TEXT]")
+        die("usage: coord slot take|wait|release merge|heavy|light [--for TEXT] [--after D-112]")
     action, name, opts = args[0], args[1], opts_of(args[2:])
     who = me()
     if action == "release":
@@ -395,6 +693,7 @@ def cmd_slot(args):
             if s and term_of(s["who"]) == term_of(who):
                 print(f"you already hold the {name} slot (until {stamp(s['expires'])})")
                 return
+            back(st, who)
             mine = next((e for e in q if term_of(e["who"]) == term_of(who)), None)
             if not s and (not q or mine is q[0]):
                 if mine:
@@ -404,11 +703,13 @@ def cmd_slot(args):
                 print(f"you hold the {name} slot until {stamp(now() + HOURS[name] * 3600)}; release it with: coord slot release {name}")
                 return
             if not mine:
-                mine = {"who": who, "for": opts.get("for", ""), "at": now(), "expires": now() + 6 * 3600}
+                mine = {"who": who, "for": opts.get("for", ""), "after": opts.get("after", ""), "at": now(),
+                        "expires": now() + 6 * 3600}
                 q.append(mine)
             mine["expires"] = now() + 6 * 3600
             pos = q.index(mine) + 1
-            holder = s["who"] if s else "nobody (someone is ahead of you in line)"
+            holder = (f"{s['who']} for {mins(s['at'])} so far, until {stamp(s['expires'])}" + (f" ({s['for']})" if s.get("for") else "")
+                      if s else "nobody (someone is ahead of you in line)")
         if action == "take":
             print(f"queued for the {name} slot, position {pos}; held by {holder}. coord will message you when it is yours.")
             sys.exit(3)
@@ -416,76 +717,320 @@ def cmd_slot(args):
 
 
 def cmd_board(args):
-    """board: everything held now."""
-    with locked_state(write=False) as st:
-        print("Slots")
-        for name in SLOTS:
-            s = st["slots"].get(name)
-            q = [e for e in st["queues"].get(name, []) if e["expires"] > now()]
-            held = f"{s['who']} since {stamp(s['at'])}, until {stamp(s['expires'])}" + (f" ({s['for']})" if s['for'] else "") if s and s["expires"] > now() else "free"
-            print(f"  {name:6} {held}" + (f"; waiting: {', '.join(e['who'] for e in q)}" if q else ""))
-        print("Reserved numbers and ids")
-        for r in sorted((r for r in st["reservations"] if live(r)), key=lambda r: r["id"]):
-            print(f"  {r['id']:28} {r['who']}  {r['for']}  {r['branch']}  (until {stamp(r['expires'])})")
-        print("Claims")
-        for c in sorted((c for c in st["claims"] if live(c)), key=lambda c: c["thing"]):
-            print(f"  {c['thing']:28} {c['who']}  {c['for']}  {c['branch']}  (until {stamp(c['expires'])})")
-        stale = [x for x in st["claims"] + st["reservations"] if x.get("status", "held") == "held" and x["expires"] <= now()]
-        if stale:
-            print(f"Expired (free to take): {', '.join(x.get('thing') or x['id'] for x in stale)}")
+    """board: main, the machine, the agents, and everything held now."""
+    fetch()
+    head, _ = sweep()
+    agents = herdr_agents()
+    with ThreadPoolExecutor(8) as ex:
+        branches = dict(zip([a[0] for a in agents], ex.map(branch_of, [a[0] for a in agents])))
+    st = snapshot()
+    if head:
+        files = head["files"]
+        print(f"Main     {head['short']} {stamp(head['at'])} by {head['author']}: {head['subject']}"
+              + (f"  [{', '.join(files[:5])}{f' +{len(files) - 5} more' if len(files) > 5 else ''}]" if files else ""))
+    load = machine_load()
+    if load:
+        print(f"Machine  {load}")
+    retired = st["agents"]
+    if agents or retired:
+        print("Agents")
+        seen = set()
+        for t, tab, status in agents:
+            seen.add(t)
+            r = retired.get(t)
+            note = f"retired, topics passed to {r['to']}" + (f" (handover: {r['file']})" if r.get("file") else "") if r else branches.get(t, "")
+            print(f"  {t:5} {tab[:22]:22} {status:8} {note}")
+        for t, r in retired.items():
+            if t not in seen:
+                print(f"  {t:5} {'':22} {'gone':8} retired, topics passed to {r['to'] or 'nobody'}"
+                      + (f" (handover: {r['file']})" if r.get("file") else ""))
+    named = {}
+    for x in st["claims"] + st["reservations"]:
+        if live(x) and x.get("branch"):
+            named.setdefault(x["branch"], set()).add(term_of(x["who"]))
+    current = {b.split(",")[0] for b in branches.values() if b}
+    rows = [(br, ", ".join(sorted(who)), branch_status(br)) for br, who in sorted(named.items()) if br not in current]
+    rows = [r for r in rows if r[2]]
+    if rows:
+        print("Other branches in use, not on main")
+        for br, who, how in rows:
+            print(f"  {br:34} {who:6} {how}")
+    print("Slots")
+    for name in SLOTS:
+        s = st["slots"].get(name)
+        q = [e for e in st["queues"].get(name, []) if e["expires"] > now()]
+        held = (f"{s['who']} for {mins(s['at'])}, until {stamp(s['expires'])}" + (f" ({s['for']})" if s.get("for") else "")
+                if s and s["expires"] > now() else "free")
+        line = "; next: " + ", ".join(f"{i}. {e['who']}" + (f" ({e['for']})" if e.get("for") else "")
+                                     + (f" after {e['after']}" if e.get("after") else "") for i, e in enumerate(q, 1)) if q else ""
+        print(f"  {name:6} {held}{line}")
+    print("Reserved numbers and ids")
+    for r in sorted((r for r in st["reservations"] if live(r)), key=lambda r: r["id"]):
+        print(f"  {r['id']:28} {r['who']}  {r['for']}  {r['branch']}  (until {stamp(r['expires'])})")
+    print("Claims")
+    for c in sorted((c for c in st["claims"] if live(c)), key=lambda c: c["thing"]):
+        print(f"  {c['thing']:28} {c['who']}  {c['for']}  {c['branch']}  (until {stamp(c['expires'])})")
+    watching = [w for w in st["watches"] if not w.get("done")]
+    if watching:
+        print("Watching: " + ", ".join(f"{w['id']} ({term_of(w['who'])})" for w in watching))
+    waiting = unread(st)
+    if waiting:
+        print("Unread messages: " + ", ".join(f"{t} {n}" for t, n in sorted(waiting.items())))
+    stale = [x for x in st["claims"] + st["reservations"] if x.get("status", "held") == "held" and x["expires"] <= now()]
+    if stale:
+        print(f"Expired (free to take): {', '.join(x.get('thing') or x['id'] for x in stale)}")
+
+
+def cmd_handover(args):
+    """handover <from> <to> [--file PATH] [--note T]: pass one agent's claims and reservations to another and mark it retired."""
+    if len(args) < 2 or args[0].startswith("--") or args[1].startswith("--"):
+        die("usage: coord handover <from terminal> <to terminal> [--file HANDOVER.md] [--note TEXT]")
+    src, dst, opts = args[0], args[1], opts_of(args[2:])
+    retire(src, dst, opts)
+
+
+def cmd_retire(args):
+    """retire [--to T] [--file PATH] [--note T]: you are stopping; your holdings pass to T, or are released."""
+    opts = opts_of(args)
+    retire(term_of(me()), opts.get("to", ""), opts)
+
+
+def retire(src, dst, opts):
+    who = me()
+    if term_of(who) not in (src, dst):
+        die("only the agent handing over, or the one taking over, can record a handover")
+    path = ""
+    if opts.get("file"):
+        f = Path(opts["file"]).expanduser()
+        if not f.is_file():
+            die(f"no such handover file: {f}")
+        path = str(f.resolve())
+    with locked_state() as st:
+        dst_who = (who if term_of(who) == dst else
+                   next((x["who"] for x in st["claims"] + st["reservations"] if term_of(x["who"]) == dst), dst)) if dst else ""
+        moved, freed = [], []
+        for x in st["claims"] + st["reservations"]:
+            if live(x) and term_of(x["who"]) == src:
+                if dst:
+                    x["who"], x["from"] = dst_who, src
+                    x.pop("reminded", None)
+                    moved.append(x.get("thing") or x["id"])
+                else:
+                    x["status"] = "released"
+                    freed.append(x.get("thing") or x["id"])
+        freed_slots = [name for name, sl in st["slots"].items() if sl and term_of(sl["who"]) == src]
+        for name in freed_slots:
+            st["slots"][name] = None
+        for q in st["queues"].values():
+            q[:] = [e for e in q if term_of(e["who"]) != src]
+        next_up = [(name, q[0]) for name in freed_slots for q in [[e for e in st["queues"].get(name, []) if e["expires"] > now()]] if q]
+        st["agents"][src] = {"status": "retired", "to": dst, "file": path, "note": opts.get("note", ""), "at": now(), "by": who}
+        st["handovers"].append({"from": src, "to": dst, "file": path, "note": opts.get("note", ""), "moved": moved, "at": now(), "by": who})
+    print(f"{src} retired" + (f"; passed to {dst}: {', '.join(moved) or 'nothing held'}" if dst else f"; released: {', '.join(freed) or 'nothing held'}"))
+    for name, e in next_up:
+        notify(e["who"], f"The {name} slot is free ({src} retired) and you are first in line: run coord slot take {name}")
+    other = dst if term_of(who) == src else src
+    if other:
+        notify(other, f"handover recorded by {who}: {src} -> {dst or 'nobody'}"
+               + (f"; claims and reservations moved: {', '.join(moved)}" if moved else "")
+               + (f"; handover file: {path}" if path else "") + (f"; {opts['note']}" if opts.get("note") else ""))
+
+
+def cmd_watch(args):
+    """watch <D-115|ID> ...: get an inbox note when it is on origin/main."""
+    if not args:
+        die("usage: coord watch <D-115|ID> ... | coord watch --off <ID>")
+    who = me()
+    if args[0] == "--off":
+        with locked_state() as st:
+            st["watches"] = [w for w in st["watches"] if not (w["id"] in args[1:] and term_of(w["who"]) == term_of(who))]
+        print(f"stopped watching {', '.join(args[1:])}")
+        return
+    fetch()
+    for ident in args:
+        if on_main(ident):
+            print(f"{ident} is already on main")
+            continue
+        with locked_state() as st:
+            if not any(w["id"] == ident and term_of(w["who"]) == term_of(who) and not w.get("done") for w in st["watches"]):
+                st["watches"].append({"id": ident, "who": who, "at": now()})
+        print(f"watching {ident}: coord tells you when it is on main (checked by coord merged and coord board)")
+
+
+def cmd_home(args):
+    """home add <folder> | home list: let a folder outside the project (a session's own repo) find this coord folder."""
+    if not args or args[0] not in ("add", "list", "remove"):
+        die("usage: coord home add <folder> | coord home remove <folder> | coord home list")
+    m = home_map()
+    if args[0] == "list":
+        print("\n".join(f"{k} -> {v}" for k, v in m.items()) or "no folders mapped")
+        return
+    if len(args) < 2:
+        die(f"usage: coord home {args[0]} <folder>")
+    folder = str(Path(args[1]).expanduser().resolve())
+    if args[0] == "add":
+        m[folder] = str(HOME)
+    else:
+        m.pop(folder, None)
+    HOMES.parent.mkdir(parents=True, exist_ok=True)
+    tmp = HOMES.with_suffix(".tmp")
+    tmp.write_text(json.dumps(m, indent=1, sort_keys=True))
+    os.replace(tmp, HOMES)
+    print(f"{folder} -> {HOME}" if args[0] == "add" else f"removed {folder}")
+
+
+def write_rulings(text):
+    tmp = RULINGS.with_suffix(".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, RULINGS)
+
+
+def ruling_text():
+    if RULINGS.exists():
+        return RULINGS.read_text()
+    owner = config().get("owner") or "the owner"
+    return f"# Rulings from {owner}\n\nAppend-only. Add one only when {owner} said it in your own session; quote their words.\n"
+
+
+def ruling_blocks(text=None):
+    return [b for b in re.split(r"(?m)^(?=## R-)", text if text is not None else ruling_text()) if b.startswith("## R-")]
+
+
+def rid(b):
+    return b.split()[1]
+
+
+def struck(b):
+    return "\n- Struck:" in b
+
+
+def field(b, name):
+    m = re.findall(rf"(?m)^- {name}: (.*)$", b)
+    return " ".join(m)
+
+
+def first_line(b):
+    owner = re.escape(config().get("owner") or "the owner")
+    m = re.search(rf'(?m)^- (?:{owner}|the owner)[^:]*: "?(.*?)"?$', b)
+    q = m.group(1) if m else b.split("\n", 1)[0]
+    return (q[:70] + "...") if len(q) > 70 else q
+
+
+def topic_of(b):
+    return b.split("\n", 1)[0].split(" ", 2)[2].strip() if len(b.split("\n", 1)[0].split(" ", 2)) > 2 else ""
+
+
+def decision_status(b):
+    ids = field(b, "Decision").replace(",", " ").split()
+    if not ids:
+        return ""
+    parts = [f"{d} on main" if on_main(d) else f"{d} not on main yet (canon does not have it: rely on this ruling)" for d in ids]
+    return "- Status: " + "; ".join(parts) + "\n"
+
+
+def show(blocks):
+    out = []
+    for b in blocks:
+        head, rest = b.split("\n", 1)
+        out.append(head + (" [STRUCK]" if struck(b) else "") + "\n" + rest.rstrip("\n") + "\n" + decision_status(b) + "\n")
+    return "".join(out)
 
 
 def cmd_ruling(args):
-    """ruling add --topic T --quote "Alaina's words" [--supersedes R-3] | ruling list [TOPIC]"""
-    if not args or args[0] not in ("add", "list", "strike"):
-        die('usage: coord ruling add --topic T --quote "..." [--supersedes R-n] | coord ruling list [topic] | coord ruling strike R-n --reason "..."')
-    text = RULINGS.read_text() if RULINGS.exists() else "# Rulings from Alaina\n\nAppend-only. Add one only when Alaina said it in your own session; quote their words.\n"
-    if args[0] == "list":
-        blocks = re.split(r"(?m)^(?=## R-)", text)
-        want = " ".join(args[1:]).lower()
-        hits = [b for b in blocks if b.startswith("## R-") and want in b.lower()]
-        print("".join(b.replace("\n", " [STRUCK]\n", 1) if "- Struck:" in b else b for b in hits) or "no rulings match")
+    """ruling add | list | find | show | link | strike"""
+    sub = args[0] if args else ""
+    if sub not in ("add", "list", "find", "show", "link", "strike"):
+        die('usage: coord ruling add --topic T --quote "..." [options] | list [words] [--mine|--by t1q] | find WORDS '
+            '| show R-n | link R-n [--decision D-n] [--pr N] [--supersedes R-n] [--touches IDS] | strike R-n --reason "..."')
+    if sub in ("list", "find"):
+        words, by, i = [], None, 1
+        while i < len(args):
+            if args[i] == "--mine":
+                by = term_of(me())
+            elif args[i] == "--by" and i + 1 < len(args):
+                by, i = args[i + 1], i + 1
+            else:
+                words.append(args[i].lower())
+            i += 1
+        hits = [b for b in ruling_blocks() if all(w in b.lower() for w in words)
+                and (by is None or term_of(field(b, "Said to")) == by)]
+        if hits:
+            fetch()
+        print(show(hits) or "no rulings match")
         return
-    if args[0] == "strike":
-        # Append-only: a wrong entry is marked struck, never deleted.
+    if sub == "show":
+        if len(args) < 2:
+            die("usage: coord ruling show R-n")
+        hits = [b for b in ruling_blocks() if rid(b) == args[1]]
+        if not hits:
+            die(f"no ruling {args[1]}")
+        fetch()
+        print(show(hits))
+        return
+    if sub in ("strike", "link"):
+        # Append-only: an entry gains lines (struck, or linked to its decision), never loses them.
         if len(args) < 2 or not re.fullmatch(r"R-\d+", args[1]):
-            die('usage: coord ruling strike R-n --reason "why it is not a ruling"')
+            die(f"usage: coord ruling {sub} R-n ...")
         opts = opts_of(args[2:])
-        if not opts.get("reason"):
+        if sub == "strike" and not opts.get("reason"):
             die("ruling strike needs --reason")
+        names = {"decision": "Decision", "pr": "PR", "supersedes": "Supersedes", "touches": "Touches"}
+        if sub == "link" and not any(k in opts for k in names):
+            die("ruling link needs --decision, --pr, --supersedes or --touches")
         who = me()
         with locked_state():
-            text = RULINGS.read_text() if RULINGS.exists() else ""
+            text = ruling_text()
             m = re.search(rf"(?ms)^## {args[1]} .*?(?=^## R-|\Z)", text)
             if not m:
                 die(f"no ruling {args[1]}")
-            if "- Struck:" in m.group(0):
+            if sub == "strike" and struck(m.group(0)):
                 die(f"{args[1]} is already struck")
-            block = m.group(0).rstrip("\n") + f"\n- Struck: {stamp()} by {who}: {opts['reason']}\n\n"
-            RULINGS.write_text(text[:m.start()] + block + text[m.end():].lstrip("\n"))
-        print(f"struck {args[1]}")
+            add = (f"- Struck: {stamp()} by {who}: {opts['reason']}\n" if sub == "strike" else
+                   "".join(f"- {names[k]}: {opts[k]}\n" for k in names if k in opts))
+            block = m.group(0).rstrip("\n") + "\n" + add + "\n"
+            write_rulings(text[:m.start()] + block + text[m.end():].lstrip("\n"))
+        print(f"{'struck' if sub == 'strike' else 'linked'} {args[1]}")
         return
     opts = opts_of(args[1:])
+    owner = config().get("owner") or "the owner"
+    para = opts.get("paraphrase") == "yes"
     if not opts.get("topic") or not opts.get("quote"):
-        die('ruling add needs --topic and --quote (Alaina\'s own words, said in your session)')
+        die(f"ruling add needs --topic and --quote ({owner}'s own words, said in your session)")
+    if para and not (opts.get("decision") or opts.get("pr") or opts.get("source")):
+        die("a paraphrase needs where the ruling can be checked: --decision D-n, --pr N or --source TEXT")
     if re.search(r"(?i)\bpropos|\bnot (yet )?ruled|\bsuggest|\bdraft\b", opts["quote"]) and opts.get("owner-words") != "yes":
-        die("that quote reads like a proposal, not the owner's words. A ruling is only what the owner said to you. "
+        die(f"that quote reads like a proposal, not {owner}'s words. A ruling is only what {owner} said to you. "
             "If these really are their words, add --owner-words yes", 3)
     who = me()
     with locked_state():
-        text = RULINGS.read_text() if RULINGS.exists() else text
+        text = ruling_text()
         n = max([int(x) for x in re.findall(r"(?m)^## R-(\d+)", text)] + [0]) + 1
-        entry = f"\n## R-{n} {opts['topic']}\n\n- Date: {stamp()}\n- Said to: {who}\n- Alaina: \"{opts['quote']}\"\n"
-        if opts.get("supersedes"):
-            entry += f"- Supersedes: {opts['supersedes']}\n"
-        RULINGS.write_text(text + entry)
+        entry = f"\n## R-{n} {opts['topic']}\n\n- Date: {stamp()}\n- Said to: {who}\n"
+        if opts.get("answer-to"):
+            entry += f"- Question: \"{opts['answer-to']}\"\n"
+        entry += (f"- {owner} (paraphrase, not their words; ruled before coord recorded it): \"{opts['quote']}\"\n" if para
+                  else f"- {owner}: \"{opts['quote']}\"\n")
+        for k, name in (("source", "Source"), ("decision", "Decision"), ("pr", "PR"), ("touches", "Touches"), ("supersedes", "Supersedes")):
+            if opts.get(k):
+                entry += f"- {name}: {opts[k]}\n"
+        write_rulings(text + entry)
     print(f"R-{n}")
+    earlier = [b for b in ruling_blocks(text) if topic_of(b) == opts["topic"] and not struck(b)]
+    if earlier:
+        print(f"earlier rulings on {opts['topic']}: " + "; ".join(f"{rid(b)} {first_line(b)}" for b in earlier), file=sys.stderr)
+        if not opts.get("supersedes"):
+            print(f"if R-{n} replaces one of them, record it: coord ruling link R-{n} --supersedes R-x", file=sys.stderr)
 
 
 def cmd_send(args):
     """send <terminal> <text>: a message that is kept even if the paste is lost."""
     if len(args) < 2:
         die("usage: coord send <terminal, e.g. t1f> <text>")
+    with locked_state(write=False) as st:
+        r = st["agents"].get(args[0])
+    if r:
+        print(f"note: {args[0]} is retired" + (f"; its topics passed to {r['to']}" if r.get("to") else "")
+              + ". Sending anyway; don't wait for an answer.", file=sys.stderr)
     if notify(args[0], f"from {me()}: {' '.join(args[1:])}"):
         print(f"sent to {args[0]} (kept in coord/inbox)")
     else:
@@ -493,14 +1038,14 @@ def cmd_send(args):
 
 
 def cmd_inbox(args):
-    """inbox: your messages since you last read."""
+    """inbox [--all]: your messages since you last read (--all: every message)."""
     who = me()
     path = INBOX / f"{term_of(who).replace('/', '_')}.md"
     text = path.read_text() if path.exists() else ""
     with locked_state() as st:
         seen = st["inbox_read"].get(term_of(who), 0)
         st["inbox_read"][term_of(who)] = len(text)
-    print(text[seen:].strip() or "no new messages")
+    print((text if "--all" in args else text[seen:]).strip() or "no new messages")
 
 
 def opts_of(args):
@@ -515,25 +1060,36 @@ def opts_of(args):
 
 HELP = """coord: who is doing what, for agents sharing one repo. State: {home}
 
-  coord board                          everything held now: slots, numbers, claims
+  coord board                          main, the machine, the agents, slots, numbers, claims
   coord reserve D [--for T] [--branch B]   take the next free decision number (prints D-112)
   coord reserve D --number 110         register a number you already use
   coord reserve-id WRK-name [--for T]  reserve a new named canon id
-  coord merged D-112 ...               your branch merged: the number stays used
+  coord merged D-112 ...               your branch merged: the number stays used; holders hear main moved
   coord release D-112 ...              you no longer need it: free it
+  coord watch D-115 ...                get a message when it is on main (--off D-115 to stop)
   coord claim <id|topic|file> [--for T] [--branch B] [--hours N]
-  coord unclaim <thing> ...
+  coord unclaim <thing> ... | --branch B | --all
   coord renew                          extend everything you hold
-  coord slot take merge|heavy [--for T]   take it or join the line (exit 3 = queued)
-  coord slot wait merge|heavy          block until it is yours
-  coord slot release merge|heavy       free it; the next in line is messaged
-  coord ruling add --topic T --quote "Alaina's words" [--supersedes R-n]
-  coord ruling list [topic]
+  coord slot take merge|heavy|light [--for T] [--after D-112]   take it or join the line (exit 3 = queued)
+  coord slot wait merge|heavy|light    block until it is yours
+  coord slot release merge|heavy|light free it; the next in line is messaged
+  coord ruling add --topic T --quote "the owner's words" [--answer-to "the question"] [--decision D-n] [--pr N]
+                   [--touches ID,ID] [--supersedes R-n]
+  coord ruling add --paraphrase yes --topic T --quote "..." --decision D-n|--pr N|--source T
+                                       a ruling given before coord, words lost: marked as not their words
+  coord ruling list [words] [--mine | --by t1q]    ruling find WORDS    ruling show R-n
+  coord ruling link R-n [--decision D-n] [--pr N] [--supersedes R-n] [--touches IDS]
   coord ruling strike R-n --reason "..."   mark a wrong entry struck (it stays in the log)
   coord send t1f "text"                message kept in coord/inbox, also pasted
-  coord inbox                          your unread messages
+  coord inbox [--all]                  your unread messages
+  coord handover <from> <to> [--file F] [--note T]   pass an agent's holdings on; it shows as retired
+  coord retire [--to T] [--file F]     you are stopping: pass your holdings on, or release them
+  coord home add <folder>              a folder outside the project finds this coord folder
 
-Expiry: reservations {r}h, claims {c}h, merge slot {m}h, heavy slot {h}h; `coord renew` extends.
+Heavy: full gates and long suites, one at a time. Light: jobs under about 10 minutes (a rebuild with
+its checkers), one at a time, beside heavy.
+Expiry: reservations {r}h, claims {c}h, merge slot {m}h, heavy slot {h}h, light {l} min; `coord renew` extends,
+and coord messages you {rem}h before a claim or reservation expires.
 Identity: $COORD_AGENT, else your Herdr terminal ($HC_TERMINAL_ID) and tab name."""
 
 
@@ -542,9 +1098,11 @@ def main():
     cmds = {"reserve": cmd_reserve, "reserve-id": cmd_reserve_id, "merged": lambda x: finish(x, "merged"),
             "release": lambda x: finish(x, "released"), "claim": cmd_claim, "unclaim": cmd_unclaim,
             "renew": cmd_renew, "slot": cmd_slot, "board": cmd_board, "ruling": cmd_ruling,
-            "send": cmd_send, "inbox": cmd_inbox}
+            "send": cmd_send, "inbox": cmd_inbox, "handover": cmd_handover, "retire": cmd_retire,
+            "watch": cmd_watch, "home": cmd_home}
     if not a or a[0] in ("help", "-h", "--help"):
-        print(HELP.format(home=os.environ.get("COORD_HOME") or "found from the current folder", r=HOURS["reservation"], c=HOURS["claim"], m=HOURS["merge"], h=HOURS["heavy"]))
+        print(HELP.format(home=os.environ.get("COORD_HOME") or "found from the current folder", r=HOURS["reservation"], c=HOURS["claim"], m=HOURS["merge"], h=HOURS["heavy"],
+                          l=int(HOURS["light"] * 60), rem=REMIND_HOURS))
         return
     if a[0] not in cmds:
         die(f"unknown command {a[0]}; run: coord help")

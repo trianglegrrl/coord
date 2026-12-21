@@ -24,21 +24,26 @@ coord finds the folder from the current directory upward (`<dir>/coord/config.js
 ## Commands
 
 ```
-coord board                               everything held now
+coord board                               main, machine load, agents and their branches, slots, holdings, unread
 coord reserve D [--for T] [--branch B]    next free number in series D
 coord reserve D --number 110              register a number you already use
 coord reserve-id WRK-name                 reserve a new named id
-coord merged D-112 | coord release D-112
+coord merged D-112 | coord release D-112  merged: everyone holding something hears main moved
+coord watch D-115 [--off]                 a message when it is on main
 coord claim <id | topic:x | file:path> [--for T] [--branch B] [--hours N]
-coord unclaim <thing> ... | coord renew
-coord slot take|wait|release merge|heavy
-coord ruling add --topic T --quote "..." [--supersedes R-n] | coord ruling list [topic]
-coord send <terminal> "text" | coord inbox
+coord unclaim <thing> ... | --branch B | --all;  coord renew
+coord slot take|wait|release merge|heavy|light [--for T] [--after D-112]
+coord ruling add --topic T --quote "..." [--answer-to Q] [--decision D-n] [--pr N] [--touches IDS] [--supersedes R-n]
+coord ruling add --paraphrase yes ... --decision D-n|--pr N|--source T   marked: not the owner's words
+coord ruling list [words] [--mine|--by T] | find WORDS | show R-n | link R-n ... | strike R-n --reason T
+coord send <terminal> "text" | coord inbox [--all]
+coord handover <from> <to> [--file F] | coord retire [--to T] [--file F]
+coord home add <folder>                   a folder outside the project finds this coord folder
 ```
 
 Exit code 3 means "someone else holds it" or "you are queued".
 
-Requires Python 3.9+ and git; `hc` (herdr-core) only for pasting messages.
+Requires Python 3.9+ and git; `hc` (herdr-core) for pasting messages and the board's branch column, `herdr-app` for its agent list (config key `space`: the Herdr space's name).
 
 ## Tests
 

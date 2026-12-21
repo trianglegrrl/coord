@@ -1,0 +1,7 @@
+{
+  "tool_name": "Glob",
+  "tool_input_preview": "{\"pattern\":\"{.local/bin/hc,bin/hc,projects/*/bin/hc,projects/*/hc}\",\"path\":\"/Users/alaina\"}",
+  "error": "Ripgrep search timed out after 20 seconds. The search may have matched files but did not complete in time. Try searching a more specific path or pattern.",
+  "timestamp": "2026-12-21T22:30:57.625Z",
+  "retry_count": 2
+}

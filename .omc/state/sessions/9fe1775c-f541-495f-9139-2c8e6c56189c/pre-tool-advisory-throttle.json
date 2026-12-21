@@ -2,9 +2,21 @@
   "version": 1,
   "entries": {
     "79a93d4a2f8f50b95f852280616242fee1855dc99a3c75211917f55e72e95fae": {
-      "last_emitted_at_ms": 1797891551518,
+      "last_emitted_at_ms": 1797892304205,
       "message": "Use parallel execution for independent tasks. Use run_in_background for long operations (npm install, builds, tests)."
+    },
+    "466399dafa2d20f60587180bad0a07358eb7f2bce724df0ff682f038ad33f5ad": {
+      "last_emitted_at_ms": 1797892193026,
+      "message": "Read multiple files in parallel when possible for faster analysis."
+    },
+    "459c54e5f35d6a58dcd90d2aecc21fa6d1f35d241bc5b134c506f87dc7b6d67b": {
+      "last_emitted_at_ms": 1797892190584,
+      "message": "Combine searches in parallel when investigating multiple patterns."
+    },
+    "d9becc67238d4297d6fb28f670a13ef054884b7ee70ef5f29fccca49499323c8": {
+      "last_emitted_at_ms": 1797892187848,
+      "message": "Spawning agent: feature-dev:code-reviewer (inherit) | Task: Review coord survey changes"
     }
   },
-  "updated_at": "2026-12-21T22:19:11.518Z"
+  "updated_at": "2026-12-21T22:31:44.205Z"
 }
