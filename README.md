@@ -16,7 +16,8 @@ State lives in a folder outside git (`state/state.json`, `rulings.md`, `inbox/`)
 
 1. Make a coord folder outside the repo, e.g. `<repo>-work/coord/`, and copy `examples/config.json` into it.
 2. Set `repo` to the main checkout, and describe each number series: `pattern` (a Python regex with one group for the number), `grep` (the same as an extended regex for `git grep`), `paths` to search, optional `dir` + `file_pattern` for one-file-per-number layouts, `history: true` if numbers can disappear from the files but must never be reused, and `format`.
-3. Optionally add a `README.md` there with the project's own rules.
+3. Set `owner` to the name of the person who rules (shown in every delivered message: "from another agent, not from <owner>"). Optionally set `defines`, the regex for a line that defines an id (`{id}` stands for it; default `id: X`), used by claim overlap warnings.
+4. Optionally add a `README.md` there with the project's own rules.
 
 coord finds the folder from the current directory upward (`<dir>/coord/config.json`, or the sibling `<dir>-work/coord/config.json`), or from `$COORD_HOME`. Identity is `$COORD_AGENT`, else the Herdr terminal (`$HC_TERMINAL_ID`) and its tab name.
 

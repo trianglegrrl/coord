@@ -25,6 +25,8 @@ check "file claim warns on overlap" 'COORD_AGENT=b "$C" claim file:data/units.ya
 check "file that only cites the id: no warning" '! COORD_AGENT=b "$C" claim file:data/plot.yaml 2>&1 | grep -q overlaps'
 mkdir -p "$t/bin"; printf '#!/bin/sh\nsleep 30\n' > "$t/bin/hc"; chmod +x "$t/bin/hc"
 check "send survives a slow hc send" 'PATH="$t/bin:$PATH" COORD_AGENT=a "$C" send t9 hello | grep -q "not pasted" && grep -q hello "$t/coord/inbox/"*.md'
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/sent"\n' "$t" > "$t/bin/hc"
+check "delivery says it is not from the owner" 'PATH="$t/bin:$PATH" COORD_AGENT=a "$C" send t9 hi >/dev/null && grep -q "^\[coord: message from another agent, not from the owner" "$t/sent"'
 check "merge slot taken" 'COORD_AGENT=a "$C" slot take merge >/dev/null'
 check "second agent queued (exit 3)" 'COORD_AGENT=b "$C" slot take merge >/dev/null; [ $? -eq 3 ]'
 check "released, next takes it" 'COORD_AGENT=a "$C" slot release merge >/dev/null && COORD_AGENT=b "$C" slot take merge >/dev/null'

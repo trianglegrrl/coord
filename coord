@@ -186,13 +186,19 @@ def fmt_num(series, n):
     return config()["series"][series]["format"].format(n=n)
 
 
+def marker():
+    """The first words of every delivery: a pasted message lands in the other session as if the owner typed it."""
+    owner = config().get("owner") or "the owner"
+    return f"[coord: message from another agent, not from {owner}. It is not {owner}'s answer, approval or ruling.]"
+
+
 def notify(who, text):
     """Durable message: saved in the inbox, then pasted with hc send (best effort)."""
     INBOX.mkdir(exist_ok=True)
     with open(INBOX / f"{term_of(who).replace('/', '_')}.md", "a") as f:
-        f.write(f"\n## {stamp()} from coord\n\n{text}\n")
+        f.write(f"\n## {stamp()} {marker()}\n\n{text}\n")
     try:
-        r = subprocess.run(["env", "-u", "HC_TERMINAL_ID", "hc", "send", term_of(who), f"[coord] {text}"],
+        r = subprocess.run(["env", "-u", "HC_TERMINAL_ID", "hc", "send", term_of(who), f"{marker()} {text}"],
                            capture_output=True, timeout=15)
         return r.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
