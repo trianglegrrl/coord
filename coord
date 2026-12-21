@@ -20,9 +20,12 @@ def trusted_home(cand):
             return False
     except OSError:
         return False
-    inside = subprocess.run(["git", *SAFE_GIT, "-C", str(cand), "rev-parse", "--is-inside-work-tree"],
-                            capture_output=True, text=True)
-    return inside.stdout.strip() != "true"
+    # Fail closed: any .git file or folder at or above it means it is inside a working tree.
+    try:
+        real = cand.resolve(strict=True)
+        return not any((d / ".git").exists() or (d / ".git").is_symlink() for d in [real, *real.parents])
+    except OSError:
+        return False
 
 
 def find_home():
