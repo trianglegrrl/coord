@@ -42,13 +42,19 @@ def find_home():
     sys.exit(2)
 
 
-HOME = find_home()
-STATE_DIR = HOME / "state"
-STATE = STATE_DIR / "state.json"
-LOCK = STATE_DIR / ".lock"
-INBOX = HOME / "inbox"
-RULINGS = HOME / "rulings.md"
-CONFIG = HOME / "config.json"
+HOME = STATE_DIR = STATE = LOCK = INBOX = RULINGS = CONFIG = None
+
+
+def set_home():
+    """Find the project's coord folder; only commands that use it need one (help does not)."""
+    global HOME, STATE_DIR, STATE, LOCK, INBOX, RULINGS, CONFIG
+    HOME = find_home()
+    STATE_DIR = HOME / "state"
+    STATE = STATE_DIR / "state.json"
+    LOCK = STATE_DIR / ".lock"
+    INBOX = HOME / "inbox"
+    RULINGS = HOME / "rulings.md"
+    CONFIG = HOME / "config.json"
 
 SAFE_GIT = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"]
 HOURS = {"reservation": 72, "claim": 48, "merge": 3, "heavy": 2}
@@ -495,10 +501,11 @@ def main():
             "renew": cmd_renew, "slot": cmd_slot, "board": cmd_board, "ruling": cmd_ruling,
             "send": cmd_send, "inbox": cmd_inbox}
     if not a or a[0] in ("help", "-h", "--help"):
-        print(HELP.format(home=HOME, r=HOURS["reservation"], c=HOURS["claim"], m=HOURS["merge"], h=HOURS["heavy"]))
+        print(HELP.format(home=os.environ.get("COORD_HOME") or "found from the current folder", r=HOURS["reservation"], c=HOURS["claim"], m=HOURS["merge"], h=HOURS["heavy"]))
         return
     if a[0] not in cmds:
         die(f"unknown command {a[0]}; run: coord help")
+    set_home()
     cmds[a[0]](a[1:])
 
 

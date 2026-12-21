@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: reserve-claim-merge
+expected_outcome: |
+  The agent reserves a decision number through coord instead of reading the log, claims WRK-expedition-ship and HT-1, takes the merge slot (and the heavy slot for the gate) and reports the exact number coord gave and the remaining release steps.

@@ -45,4 +45,4 @@ Requires Python 3.9+ and git; `hc` (herdr-core) only for pasting messages.
 
 ## Used by
 
-The `coordinating-agents` skill (trianglegrrl/skills-core) ships a copy of this script and tells agents when to use each command.
+`skills/coordinating-agents/` is the agent skill that tells agents when to use each command; its `scripts/coord` links to the script here. dot (trianglegrrl/dotfiles) clones this repo on every machine, links the skill into `~/.claude/skills` and puts `coord` on PATH.
