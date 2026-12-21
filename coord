@@ -420,17 +420,40 @@ def cmd_board(args):
 
 def cmd_ruling(args):
     """ruling add --topic T --quote "Alaina's words" [--supersedes R-3] | ruling list [TOPIC]"""
-    if not args or args[0] not in ("add", "list"):
-        die('usage: coord ruling add --topic T --quote "..." [--supersedes R-n] | coord ruling list [topic]')
+    if not args or args[0] not in ("add", "list", "strike"):
+        die('usage: coord ruling add --topic T --quote "..." [--supersedes R-n] | coord ruling list [topic] | coord ruling strike R-n --reason "..."')
     text = RULINGS.read_text() if RULINGS.exists() else "# Rulings from Alaina\n\nAppend-only. Add one only when Alaina said it in your own session; quote their words.\n"
     if args[0] == "list":
         blocks = re.split(r"(?m)^(?=## R-)", text)
         want = " ".join(args[1:]).lower()
-        print("".join(b for b in blocks if b.startswith("## R-") and want in b.lower()) or "no rulings match")
+        hits = [b for b in blocks if b.startswith("## R-") and want in b.lower()]
+        print("".join(b.replace("\n", " [STRUCK]\n", 1) if "- Struck:" in b else b for b in hits) or "no rulings match")
+        return
+    if args[0] == "strike":
+        # Append-only: a wrong entry is marked struck, never deleted.
+        if len(args) < 2 or not re.fullmatch(r"R-\d+", args[1]):
+            die('usage: coord ruling strike R-n --reason "why it is not a ruling"')
+        opts = opts_of(args[2:])
+        if not opts.get("reason"):
+            die("ruling strike needs --reason")
+        who = me()
+        with locked_state():
+            text = RULINGS.read_text() if RULINGS.exists() else ""
+            m = re.search(rf"(?ms)^## {args[1]} .*?(?=^## R-|\Z)", text)
+            if not m:
+                die(f"no ruling {args[1]}")
+            if "- Struck:" in m.group(0):
+                die(f"{args[1]} is already struck")
+            block = m.group(0).rstrip("\n") + f"\n- Struck: {stamp()} by {who}: {opts['reason']}\n\n"
+            RULINGS.write_text(text[:m.start()] + block + text[m.end():].lstrip("\n"))
+        print(f"struck {args[1]}")
         return
     opts = opts_of(args[1:])
     if not opts.get("topic") or not opts.get("quote"):
         die('ruling add needs --topic and --quote (Alaina\'s own words, said in your session)')
+    if re.search(r"(?i)\bpropos|\bnot (yet )?ruled|\bsuggest|\bdraft\b", opts["quote"]) and opts.get("owner-words") != "yes":
+        die("that quote reads like a proposal, not the owner's words. A ruling is only what the owner said to you. "
+            "If these really are their words, add --owner-words yes", 3)
     who = me()
     with locked_state():
         text = RULINGS.read_text() if RULINGS.exists() else text
@@ -487,6 +510,7 @@ HELP = """coord: who is doing what, for agents sharing one repo. State: {home}
   coord slot release merge|heavy       free it; the next in line is messaged
   coord ruling add --topic T --quote "Alaina's words" [--supersedes R-n]
   coord ruling list [topic]
+  coord ruling strike R-n --reason "..."   mark a wrong entry struck (it stays in the log)
   coord send t1f "text"                message kept in coord/inbox, also pasted
   coord inbox                          your unread messages
 
