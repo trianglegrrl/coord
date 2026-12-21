@@ -12,6 +12,19 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+def trusted_home(cand):
+    """A found coord folder is used only if it is ours and outside any git working tree: a repo
+    someone else wrote could otherwise ship a coord/config.json that points coord at their repo."""
+    try:
+        if (cand / "config.json").stat().st_uid != os.getuid():
+            return False
+    except OSError:
+        return False
+    inside = subprocess.run(["git", *SAFE_GIT, "-C", str(cand), "rev-parse", "--is-inside-work-tree"],
+                            capture_output=True, text=True)
+    return inside.stdout.strip() != "true"
+
+
 def find_home():
     """The project's coord folder: $COORD_HOME, else found from the current folder upward:
     <dir>/coord/config.json, or the sibling work folder <dir>-work/coord/config.json."""
@@ -20,7 +33,7 @@ def find_home():
         return Path(env).expanduser().resolve()
     for d in [Path.cwd(), *Path.cwd().parents]:
         for cand in (d / "coord", d.parent / f"{d.name}-work" / "coord"):
-            if (cand / "config.json").is_file():
+            if (cand / "config.json").is_file() and trusted_home(cand):
                 return cand.resolve()
     print("coord: no coord folder found from here; set COORD_HOME=<project work folder>/coord", file=sys.stderr)
     sys.exit(2)
@@ -34,6 +47,7 @@ INBOX = HOME / "inbox"
 RULINGS = HOME / "rulings.md"
 CONFIG = HOME / "config.json"
 
+SAFE_GIT = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"]
 HOURS = {"reservation": 72, "claim": 48, "merge": 3, "heavy": 2}
 SLOTS = ("merge", "heavy")
 
@@ -103,7 +117,7 @@ def live(entry):
 
 def git(*args, check=True):
     repo = config()["repo"]
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    r = subprocess.run(["git", *SAFE_GIT, "-C", repo, *args], capture_output=True, text=True)
     if check and r.returncode not in (0, 1):
         die(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:300]}")
     return r.stdout
@@ -120,7 +134,7 @@ def used_numbers(series):
     rx = re.compile(spec["pattern"], re.M)
     refs = all_refs()
     for i in range(0, len(refs), 100):
-        r = subprocess.run(["git", "-C", config()["repo"], "grep", "-h", "-o", "-E", spec["grep"], *refs[i:i + 100],
+        r = subprocess.run(["git", *SAFE_GIT, "-C", config()["repo"], "grep", "-h", "-o", "-E", spec["grep"], *refs[i:i + 100],
                             "--", *spec["paths"]], capture_output=True, text=True)
         if r.returncode not in (0, 1):
             die(f"git grep for {series} failed: {r.stderr.strip()[:300]}")
@@ -156,7 +170,7 @@ def used_numbers(series):
 
 
 def fetch():
-    subprocess.run(["git", "-C", config()["repo"], "fetch", "-q", "--all", "--prune"], capture_output=True, timeout=60)
+    subprocess.run(["git", *SAFE_GIT, "-C", config()["repo"], "fetch", "-q", "--all", "--prune"], capture_output=True, timeout=60)
 
 
 def fmt_num(series, n):
