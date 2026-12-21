@@ -1,0 +1,8 @@
+{
+ "repo": "/path/to/your/repo",
+ "series": {
+  "D": {"pattern": "^## D-([0-9]+)", "grep": "^## D-[0-9]+", "paths": ["docs/decision-log.md"],
+        "dir": "docs/decisions", "file_pattern": "^D-([0-9]+)", "format": "D-{n:03d}"},
+  "O": {"pattern": "\\bO-([0-9]+)\\b", "grep": "O-[0-9]+", "paths": ["data/outline.yaml"], "history": true, "format": "O-{n:02d}"}
+ }
+}

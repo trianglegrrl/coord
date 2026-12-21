@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""coord: coordination for several agents working on one repo.
+
+Shared state lives beside this file (state/state.json, rulings.md, inbox/), outside git,
+so every worktree and every session sees the same thing at once. Every change is made
+under an exclusive file lock, so two agents can never take the same number or slot.
+
+Run `coord help` for the commands.
+"""
+import fcntl, json, os, re, subprocess, sys, time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+def find_home():
+    """The project's coord folder: $COORD_HOME, else found from the current folder upward:
+    <dir>/coord/config.json, or the sibling work folder <dir>-work/coord/config.json."""
+    env = os.environ.get("COORD_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    for d in [Path.cwd(), *Path.cwd().parents]:
+        for cand in (d / "coord", d.parent / f"{d.name}-work" / "coord"):
+            if (cand / "config.json").is_file():
+                return cand.resolve()
+    print("coord: no coord folder found from here; set COORD_HOME=<project work folder>/coord", file=sys.stderr)
+    sys.exit(2)
+
+
+HOME = find_home()
+STATE_DIR = HOME / "state"
+STATE = STATE_DIR / "state.json"
+LOCK = STATE_DIR / ".lock"
+INBOX = HOME / "inbox"
+RULINGS = HOME / "rulings.md"
+CONFIG = HOME / "config.json"
+
+HOURS = {"reservation": 72, "claim": 48, "merge": 3, "heavy": 2}
+SLOTS = ("merge", "heavy")
+
+
+def die(msg, code=1):
+    print(f"coord: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return time.time()
+
+
+def stamp(t=None):
+    return datetime.fromtimestamp(t or now(), timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except (OSError, ValueError) as e:
+        die(f"cannot read {CONFIG}: {e}")
+
+
+def me():
+    """Who is asking: COORD_AGENT, else the hc terminal address plus its tab name."""
+    name = os.environ.get("COORD_AGENT")
+    if name:
+        return name
+    term = os.environ.get("HC_TERMINAL_ID")
+    if not term:
+        die("set COORD_AGENT=<your name> (no HC_TERMINAL_ID: not in a Herdr terminal)")
+    try:
+        out = subprocess.run(["hc", "get", term, "--json"], capture_output=True, text=True, timeout=5).stdout
+        where = json.loads(out).get("labels", {}).get("where", "")
+        tab = where.split(" / ", 1)[-1] if where else ""
+    except Exception:
+        tab = ""
+    return f"{term} ({tab})" if tab else term
+
+
+def term_of(who):
+    return who.split(" ", 1)[0]
+
+
+@contextmanager
+def locked_state(write=True):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            st = json.loads(STATE.read_text()) if STATE.exists() else {}
+        except ValueError:
+            die(f"{STATE} is not valid JSON; fix it by hand (it is the only copy)")
+        for k, v in (("reservations", []), ("claims", []), ("slots", {}), ("queues", {}), ("inbox_read", {})):
+            st.setdefault(k, v)
+        yield st
+        if write:
+            tmp = STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(st, indent=1, sort_keys=True))
+            os.replace(tmp, STATE)
+
+
+def live(entry):
+    return entry.get("status", "held") == "held" and entry["expires"] > now()
+
+
+def git(*args, check=True):
+    repo = config()["repo"]
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and r.returncode not in (0, 1):
+        die(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:300]}")
+    return r.stdout
+
+
+def all_refs():
+    return [r for r in git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").split() if not r.endswith("/HEAD")]
+
+
+def used_numbers(series):
+    """Every number of a series used on any branch (local or remote), from git, not from memory."""
+    spec = config()["series"][series]
+    nums = set()
+    rx = re.compile(spec["pattern"], re.M)
+    refs = all_refs()
+    for i in range(0, len(refs), 100):
+        r = subprocess.run(["git", "-C", config()["repo"], "grep", "-h", "-o", "-E", spec["grep"], *refs[i:i + 100],
+                            "--", *spec["paths"]], capture_output=True, text=True)
+        if r.returncode not in (0, 1):
+            die(f"git grep for {series} failed: {r.stderr.strip()[:300]}")
+        nums.update(int(m.group(1)) for m in rx.finditer(r.stdout))
+    # Numbers written in a worktree but not yet committed.
+    for line in git("worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            wt = Path(line[9:])
+            for rel in spec["paths"]:
+                try:
+                    nums.update(int(m.group(1)) for m in rx.finditer((wt / rel).read_text(errors="replace")))
+                except OSError:
+                    pass
+            if spec.get("dir") and (wt / spec["dir"]).is_dir():
+                for f in (wt / spec["dir"]).iterdir():
+                    m = re.search(spec["file_pattern"], f.name)
+                    if m:
+                        nums.add(int(m.group(1)))
+    if spec.get("history"):
+        # Numbers removed when settled are never reused: read every version ever committed.
+        out = git("log", "--all", "-p", "--format=", "--", *spec["paths"], check=False)
+        nums.update(int(m.group(1)) for m in rx.finditer(out))
+    if spec.get("dir"):
+        drx = re.compile(spec["file_pattern"])
+        for ref in refs:
+            for name in git("ls-tree", "--name-only", f"{ref}:{spec['dir']}", check=False).split():
+                m = drx.search(name)
+                if m:
+                    nums.add(int(m.group(1)))
+    if not nums:
+        die(f"found no {series} numbers anywhere in git; check config.json before trusting a number")
+    return nums
+
+
+def fetch():
+    subprocess.run(["git", "-C", config()["repo"], "fetch", "-q", "--all", "--prune"], capture_output=True, timeout=60)
+
+
+def fmt_num(series, n):
+    return config()["series"][series]["format"].format(n=n)
+
+
+def notify(who, text):
+    """Durable message: saved in the inbox, then pasted with hc send (best effort)."""
+    INBOX.mkdir(exist_ok=True)
+    with open(INBOX / f"{term_of(who).replace('/', '_')}.md", "a") as f:
+        f.write(f"\n## {stamp()} from coord\n\n{text}\n")
+    subprocess.run(["env", "-u", "HC_TERMINAL_ID", "hc", "send", term_of(who), f"[coord] {text}"],
+                   capture_output=True, timeout=15)
+
+
+# ---- commands -------------------------------------------------------------------------
+
+def cmd_reserve(args):
+    """reserve <series> [--for TEXT] [--branch B]: take the next free number (D-112)."""
+    if not args:
+        die("usage: coord reserve <series> [--number N] [--for TEXT] [--branch B]   series: " + ", ".join(config()["series"]))
+    series, opts = args[0], opts_of(args[1:])
+    if series not in config()["series"]:
+        die(f"unknown series {series}; known: {', '.join(config()['series'])}. For a named id use: coord reserve-id <ID>")
+    fetch()
+    who = me()
+    with locked_state() as st:
+        held = {r["n"]: r for r in st["reservations"] if r["series"] == series and (live(r) or r.get("status") == "merged")}
+        if opts.get("number"):
+            # Register a number you already use (written before coord existed, or agreed by message).
+            n = int(opts["number"])
+            other = held.get(n)
+            if other and term_of(other["who"]) != term_of(who):
+                die(f"{fmt_num(series, n)} is already reserved by {other['who']} ({other['for']})", 3)
+        else:
+            used = used_numbers(series)
+            n = max(used | set(held) | {0}) + 1
+        st["reservations"].append({"series": series, "n": n, "id": fmt_num(series, n), "who": who,
+                                   "for": opts.get("for", ""), "branch": opts.get("branch", ""),
+                                   "at": now(), "expires": now() + HOURS["reservation"] * 3600, "status": "held"})
+    print(fmt_num(series, n))
+
+
+def cmd_reserve_id(args):
+    """reserve-id <ID> [--for TEXT]: reserve a new named canon id (WRK-landing-capsule)."""
+    if not args:
+        die("usage: coord reserve-id <ID> [--for TEXT]")
+    ident, opts = args[0], opts_of(args[1:])
+    if not re.fullmatch(r"[A-Z]+-[A-Za-z0-9-]+", ident):
+        die(f"{ident} does not look like a canon id (PREFIX-name)")
+    fetch()
+    who = me()
+    with locked_state() as st:
+        for r in st["reservations"]:
+            if r["id"] == ident and live(r):
+                die(f"{ident} is already reserved by {r['who']} ({r['for']})", 3)
+        found = git("grep", "-l", "-w", "-F", ident, "origin/main", "--", "data", check=False).strip()
+        if found:
+            die(f"{ident} already exists on origin/main: {found.splitlines()[0].split(':', 1)[-1]}", 3)
+        st["reservations"].append({"series": "id", "n": None, "id": ident, "who": who, "for": opts.get("for", ""),
+                                   "branch": opts.get("branch", ""), "at": now(),
+                                   "expires": now() + HOURS["reservation"] * 3600, "status": "held"})
+    others = [r for r in git("grep", "-l", "-w", "-F", ident, *all_refs(), "--", "data", check=False).split()
+              if not r.startswith("origin/main:")]
+    print(ident)
+    if others:
+        print(f"note: {ident} already appears on branch {others[0].split(':')[0]}; check it isn't someone else's", file=sys.stderr)
+
+
+def finish(args, status):
+    if not args:
+        die(f"usage: coord {'merged' if status == 'merged' else 'release'} <D-112|ID> ...")
+    with locked_state() as st:
+        for ident in args:
+            hits = [r for r in st["reservations"] if r["id"] == ident and r.get("status", "held") == "held"]
+            if not hits and status == "merged":
+                # Merged without a reservation (e.g. before coord existed): record it as used.
+                m = re.fullmatch(r"([A-Z]+)-0*([0-9]+)", ident)
+                series = m.group(1) if m and m.group(1) in config()["series"] else "id"
+                st["reservations"].append({"series": series, "n": int(m.group(2)) if series != "id" else None,
+                                           "id": ident, "who": me(), "for": "merged before it was reserved",
+                                           "branch": "", "at": now(), "expires": now(), "status": "merged",
+                                           "done_at": now()})
+                print(f"{ident}: recorded as merged (it had no reservation)")
+                continue
+            if not hits:
+                die(f"no held reservation {ident}")
+            for r in hits:
+                r["status"] = status
+                r["done_at"] = now()
+            print(f"{ident}: {status}")
+
+
+def cmd_claim(args):
+    """claim <thing> [--for TEXT] [--branch B] [--hours N]: say you are changing a canon id, topic or file."""
+    if not args:
+        die("usage: coord claim <canon id | topic | file> [--for TEXT] [--branch B] [--hours N]")
+    thing, opts = args[0], opts_of(args[1:])
+    who = me()
+    hours = float(opts.get("hours", HOURS["claim"]))
+    with locked_state() as st:
+        for c in st["claims"]:
+            if c["thing"] == thing and live(c):
+                if term_of(c["who"]) == term_of(who):
+                    c["expires"] = now() + hours * 3600
+                    print(f"renewed {thing}")
+                    return
+                die(f"{thing} is claimed by {c['who']} since {stamp(c['at'])} ({c['for']}). "
+                    f"Ask them (coord send {term_of(c['who'])} ...) before changing it.", 3)
+        st["claims"].append({"thing": thing, "who": who, "for": opts.get("for", ""), "branch": opts.get("branch", ""),
+                             "at": now(), "expires": now() + hours * 3600, "status": "held"})
+        others = [c for c in st["claims"] if live(c) and term_of(c["who"]) != term_of(who)]
+    print(f"claimed {thing}")
+    for c, why in overlaps(thing, others):
+        print(f"warning: overlaps {c['thing']}, claimed by {c['who']} ({why}); agree with them who edits what", file=sys.stderr)
+
+
+def files_of(ident):
+    """Files on origin/main that mention a canon id (where its unit lives)."""
+    out = git("grep", "-l", "-w", "-F", ident, "origin/main", "--", "data", "docs", ":!data/build", check=False)
+    return {line.split(":", 1)[1] for line in out.split()}
+
+
+def overlaps(thing, others):
+    """Claims by others that cover the same unit from the other side: a file holding a claimed id, or an id in a claimed file."""
+    found = []
+    if thing.startswith("file:"):
+        path = thing[5:]
+        for c in others:
+            if not c["thing"].startswith(("file:", "topic:")) and path in files_of(c["thing"]):
+                found.append((c, f"{c['thing']} lives in {path}"))
+    elif not thing.startswith("topic:"):
+        files = files_of(thing)
+        for c in others:
+            if c["thing"].startswith("file:") and c["thing"][5:] in files:
+                found.append((c, f"{thing} lives in {c['thing'][5:]}"))
+    return found
+
+
+def cmd_unclaim(args):
+    if not args:
+        die("usage: coord unclaim <thing> ...")
+    who = me()
+    with locked_state() as st:
+        for thing in args:
+            hits = [c for c in st["claims"] if c["thing"] == thing and live(c) and term_of(c["who"]) == term_of(who)]
+            if not hits:
+                die(f"you hold no claim on {thing}")
+            for c in hits:
+                c["status"] = "released"
+            print(f"released {thing}")
+
+
+def cmd_renew(args):
+    """renew: push back the expiry of everything you hold."""
+    who = me()
+    with locked_state() as st:
+        n = 0
+        for c in st["claims"] + st["reservations"]:
+            if live(c) and term_of(c["who"]) == term_of(who):
+                c["expires"] = now() + HOURS["claim" if "thing" in c else "reservation"] * 3600
+                n += 1
+        for name, s in st["slots"].items():
+            if s and term_of(s["who"]) == term_of(who):
+                s["expires"] = now() + HOURS[name] * 3600
+                n += 1
+    print(f"renewed {n}")
+
+
+def cmd_slot(args):
+    """slot take|release|wait <merge|heavy> [--for TEXT]"""
+    if len(args) < 2 or args[0] not in ("take", "release", "wait") or args[1] not in SLOTS:
+        die("usage: coord slot take|wait|release merge|heavy [--for TEXT]")
+    action, name, opts = args[0], args[1], opts_of(args[2:])
+    who = me()
+    if action == "release":
+        nxt = None
+        with locked_state() as st:
+            s = st["slots"].get(name)
+            if not s or term_of(s["who"]) != term_of(who):
+                die(f"you do not hold the {name} slot")
+            st["slots"][name] = None
+            q = st["queues"].get(name, [])
+            nxt = q[0] if q else None
+        print(f"released the {name} slot")
+        if nxt:
+            notify(nxt["who"], f"The {name} slot is free and you are first in line: run coord slot take {name}")
+        return
+    while True:
+        with locked_state() as st:
+            s = st["slots"].get(name)
+            q = st["queues"].setdefault(name, [])
+            q[:] = [e for e in q if e["expires"] > now()]
+            if s and s["expires"] <= now():
+                s = st["slots"][name] = None
+            if s and term_of(s["who"]) == term_of(who):
+                print(f"you already hold the {name} slot (until {stamp(s['expires'])})")
+                return
+            mine = next((e for e in q if term_of(e["who"]) == term_of(who)), None)
+            if not s and (not q or mine is q[0]):
+                if mine:
+                    q.remove(mine)
+                st["slots"][name] = {"who": who, "for": opts.get("for", ""), "at": now(),
+                                     "expires": now() + HOURS[name] * 3600}
+                print(f"you hold the {name} slot until {stamp(now() + HOURS[name] * 3600)}; release it with: coord slot release {name}")
+                return
+            if not mine:
+                mine = {"who": who, "for": opts.get("for", ""), "at": now(), "expires": now() + 6 * 3600}
+                q.append(mine)
+            mine["expires"] = now() + 6 * 3600
+            pos = q.index(mine) + 1
+            holder = s["who"] if s else "nobody (someone is ahead of you in line)"
+        if action == "take":
+            print(f"queued for the {name} slot, position {pos}; held by {holder}. coord will message you when it is yours.")
+            sys.exit(3)
+        time.sleep(30)
+
+
+def cmd_board(args):
+    """board: everything held now."""
+    with locked_state(write=False) as st:
+        print("Slots")
+        for name in SLOTS:
+            s = st["slots"].get(name)
+            q = [e for e in st["queues"].get(name, []) if e["expires"] > now()]
+            held = f"{s['who']} since {stamp(s['at'])}, until {stamp(s['expires'])}" + (f" ({s['for']})" if s['for'] else "") if s and s["expires"] > now() else "free"
+            print(f"  {name:6} {held}" + (f"; waiting: {', '.join(e['who'] for e in q)}" if q else ""))
+        print("Reserved numbers and ids")
+        for r in sorted((r for r in st["reservations"] if live(r)), key=lambda r: r["id"]):
+            print(f"  {r['id']:28} {r['who']}  {r['for']}  {r['branch']}  (until {stamp(r['expires'])})")
+        print("Claims")
+        for c in sorted((c for c in st["claims"] if live(c)), key=lambda c: c["thing"]):
+            print(f"  {c['thing']:28} {c['who']}  {c['for']}  {c['branch']}  (until {stamp(c['expires'])})")
+        stale = [x for x in st["claims"] + st["reservations"] if x.get("status", "held") == "held" and x["expires"] <= now()]
+        if stale:
+            print(f"Expired (free to take): {', '.join(x.get('thing') or x['id'] for x in stale)}")
+
+
+def cmd_ruling(args):
+    """ruling add --topic T --quote "Alaina's words" [--supersedes R-3] | ruling list [TOPIC]"""
+    if not args or args[0] not in ("add", "list"):
+        die('usage: coord ruling add --topic T --quote "..." [--supersedes R-n] | coord ruling list [topic]')
+    text = RULINGS.read_text() if RULINGS.exists() else "# Rulings from Alaina\n\nAppend-only. Add one only when Alaina said it in your own session; quote their words.\n"
+    if args[0] == "list":
+        blocks = re.split(r"(?m)^(?=## R-)", text)
+        want = " ".join(args[1:]).lower()
+        print("".join(b for b in blocks if b.startswith("## R-") and want in b.lower()) or "no rulings match")
+        return
+    opts = opts_of(args[1:])
+    if not opts.get("topic") or not opts.get("quote"):
+        die('ruling add needs --topic and --quote (Alaina\'s own words, said in your session)')
+    who = me()
+    with locked_state():
+        text = RULINGS.read_text() if RULINGS.exists() else text
+        n = max([int(x) for x in re.findall(r"(?m)^## R-(\d+)", text)] + [0]) + 1
+        entry = f"\n## R-{n} {opts['topic']}\n\n- Date: {stamp()}\n- Said to: {who}\n- Alaina: \"{opts['quote']}\"\n"
+        if opts.get("supersedes"):
+            entry += f"- Supersedes: {opts['supersedes']}\n"
+        RULINGS.write_text(text + entry)
+    print(f"R-{n}")
+
+
+def cmd_send(args):
+    """send <terminal> <text>: a message that is kept even if the paste is lost."""
+    if len(args) < 2:
+        die("usage: coord send <terminal, e.g. t1f> <text>")
+    notify(args[0], f"from {me()}: {' '.join(args[1:])}")
+    print(f"sent to {args[0]} (kept in coord/inbox)")
+
+
+def cmd_inbox(args):
+    """inbox: your messages since you last read."""
+    who = me()
+    path = INBOX / f"{term_of(who).replace('/', '_')}.md"
+    text = path.read_text() if path.exists() else ""
+    with locked_state() as st:
+        seen = st["inbox_read"].get(term_of(who), 0)
+        st["inbox_read"][term_of(who)] = len(text)
+    print(text[seen:].strip() or "no new messages")
+
+
+def opts_of(args):
+    out, i = {}, 0
+    while i < len(args):
+        if not args[i].startswith("--") or i + 1 >= len(args):
+            die(f"expected --option value, got {args[i]}")
+        out[args[i][2:]] = args[i + 1]
+        i += 2
+    return out
+
+
+HELP = """coord: who is doing what, for agents sharing one repo. State: {home}
+
+  coord board                          everything held now: slots, numbers, claims
+  coord reserve D [--for T] [--branch B]   take the next free decision number (prints D-112)
+  coord reserve D --number 110         register a number you already use
+  coord reserve-id WRK-name [--for T]  reserve a new named canon id
+  coord merged D-112 ...               your branch merged: the number stays used
+  coord release D-112 ...              you no longer need it: free it
+  coord claim <id|topic|file> [--for T] [--branch B] [--hours N]
+  coord unclaim <thing> ...
+  coord renew                          extend everything you hold
+  coord slot take merge|heavy [--for T]   take it or join the line (exit 3 = queued)
+  coord slot wait merge|heavy          block until it is yours
+  coord slot release merge|heavy       free it; the next in line is messaged
+  coord ruling add --topic T --quote "Alaina's words" [--supersedes R-n]
+  coord ruling list [topic]
+  coord send t1f "text"                message kept in coord/inbox, also pasted
+  coord inbox                          your unread messages
+
+Expiry: reservations {r}h, claims {c}h, merge slot {m}h, heavy slot {h}h; `coord renew` extends.
+Identity: $COORD_AGENT, else your Herdr terminal ($HC_TERMINAL_ID) and tab name."""
+
+
+def main():
+    a = sys.argv[1:]
+    cmds = {"reserve": cmd_reserve, "reserve-id": cmd_reserve_id, "merged": lambda x: finish(x, "merged"),
+            "release": lambda x: finish(x, "released"), "claim": cmd_claim, "unclaim": cmd_unclaim,
+            "renew": cmd_renew, "slot": cmd_slot, "board": cmd_board, "ruling": cmd_ruling,
+            "send": cmd_send, "inbox": cmd_inbox}
+    if not a or a[0] in ("help", "-h", "--help"):
+        print(HELP.format(home=HOME, r=HOURS["reservation"], c=HOURS["claim"], m=HOURS["merge"], h=HOURS["heavy"]))
+        return
+    if a[0] not in cmds:
+        die(f"unknown command {a[0]}; run: coord help")
+    cmds[a[0]](a[1:])
+
+
+if __name__ == "__main__":
+    main()
